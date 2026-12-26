@@ -9,20 +9,44 @@ use Valgorithms\Rigmesh\Jobs\JobManager;
 /**
  * Compiles a StoryboardSpec into `rigmesh.byond.schedule.v1` batches:
  *   - Continuity-locked shots (`continuityGroup !== null`) stay in sequential
- *     single-world batches pinned to one peer (no resets between takes).
- *   - Independent continuity groups and standalone shots fan out round-robin
- *     across available paired peers via `JobDispatcher`'s `target_peer`.
+ *     single-world batches pinned to one peer/worker slot (no resets between takes).
+ *   - Independent continuity groups and standalone shots fan out across available
+ *     paired peers and/or local worker slots (`local#0`, `local#1`, ...), balanced
+ *     by Longest-Processing-Time-First (LPT) makespan scheduling by default.
  */
 final class StoryboardScheduler
 {
     public const string SCHEDULE_SCHEMA = 'rigmesh.byond.schedule.v1';
 
     /**
-     * @param list<string> $availablePeers Optional ordered list of peer IDs
+     * Expand one peer ID into `$slots` distinct worker slot IDs (`peer#0`, `peer#1`, ...).
+     *
+     * @return list<string>
+     */
+    public static function expandWorkerSlots(string $peerId, int $slots): array
+    {
+        $trimmed = trim($peerId);
+        if ($trimmed === '' || $slots < 1 || $slots > 32) {
+            throw new \InvalidArgumentException('peerId must be non-empty and slots must be between 1 and 32.');
+        }
+
+        $out = [];
+        for ($i = 0; $i < $slots; $i++) {
+            $out[] = "{$trimmed}#{$i}";
+        }
+
+        return $out;
+    }
+
+    /**
+     * @param list<string> $availablePeers Optional ordered list of peer/slot IDs
      * @return array<string, mixed>
      */
-    public static function buildSchedule(StoryboardSpec $spec, array $availablePeers = []): array
-    {
+    public static function buildSchedule(
+        StoryboardSpec $spec,
+        array $availablePeers = [],
+        bool $balanceByDuration = true,
+    ): array {
         /** @var array<string, list<StoryboardShot>> $grouped */
         $grouped = [];
         foreach ($spec->shots as $shot) {
@@ -33,12 +57,11 @@ final class StoryboardScheduler
         }
 
         $peers = array_values(array_filter(array_map('trim', $availablePeers), static fn (string $p): bool => $p !== ''));
-        $batches = [];
-        $idx = 0;
+        $rawBatches = [];
+        $order = 0;
 
         foreach ($grouped as $key => $shots) {
             usort($shots, static fn (StoryboardShot $a, StoryboardShot $b): int => $a->startBar <=> $b->startBar);
-            $targetPeer = $peers !== [] ? $peers[$idx % count($peers)] : null;
             $first = $shots[0];
             $estimatedSeconds = 0.0;
             $serializedShots = [];
@@ -55,25 +78,73 @@ final class StoryboardScheduler
                 ];
             }
 
-            $batches[] = [
+            $rawBatches[] = [
+                '_order' => $order++,
                 'batch_id' => 'batch_' . preg_replace('/[^A-Za-z0-9._-]/', '_', $key),
                 'continuity_group' => $first->continuityGroup,
-                'target_peer' => $targetPeer,
+                'target_peer' => null,
                 'map_override' => $first->mapOverride,
                 'probe_id' => $first->probeId,
                 'shot_count' => count($shots),
+                'estimated_duration_seconds' => round($estimatedSeconds, 3),
                 'timeout_seconds' => max(60, min(86_400, (int) ceil($estimatedSeconds + 60.0))),
                 'shots' => $serializedShots,
             ];
-            $idx++;
         }
+
+        /** @var array<string, float> $peerLoads */
+        $peerLoads = [];
+        foreach ($peers as $peer) {
+            $peerLoads[$peer] = 0.0;
+        }
+
+        if ($balanceByDuration && $peers !== []) {
+            // Longest-Processing-Time-First (LPT): schedule heaviest batches first to minimize makespan.
+            usort($rawBatches, static function (array $a, array $b): int {
+                $cmp = $b['estimated_duration_seconds'] <=> $a['estimated_duration_seconds'];
+                return $cmp !== 0 ? $cmp : ($a['_order'] <=> $b['_order']);
+            });
+            foreach ($rawBatches as &$batch) {
+                $bestPeer = $peers[0];
+                $bestLoad = $peerLoads[$bestPeer];
+                foreach ($peers as $candidate) {
+                    if ($peerLoads[$candidate] < $bestLoad) {
+                        $bestPeer = $candidate;
+                        $bestLoad = $peerLoads[$candidate];
+                    }
+                }
+                $batch['target_peer'] = $bestPeer;
+                $peerLoads[$bestPeer] += (float) $batch['estimated_duration_seconds'];
+            }
+            unset($batch);
+        } elseif ($peers !== []) {
+            foreach ($rawBatches as $idx => &$batch) {
+                $targetPeer = $peers[$idx % count($peers)];
+                $batch['target_peer'] = $targetPeer;
+                $peerLoads[$targetPeer] += (float) $batch['estimated_duration_seconds'];
+            }
+            unset($batch);
+        }
+
+        $batches = [];
+        foreach ($rawBatches as $batch) {
+            unset($batch['_order']);
+            $batches[] = $batch;
+        }
+
+        $makespan = $peerLoads !== []
+            ? max($peerLoads)
+            : array_sum(array_column($batches, 'estimated_duration_seconds'));
 
         return [
             'schema' => self::SCHEDULE_SCHEMA,
             'title' => $spec->title,
             'beat_grid' => $spec->beatGrid->toArray(),
+            'scheduling_policy' => $balanceByDuration ? 'lpt_makespan' : 'round_robin',
             'batch_count' => count($batches),
             'peer_pool_size' => count($peers),
+            'estimated_makespan_seconds' => round((float) $makespan, 3),
+            'peer_loads_seconds' => array_map(static fn (float $v): float => round($v, 3), $peerLoads),
             'batches' => $batches,
         ];
     }
@@ -84,9 +155,13 @@ final class StoryboardScheduler
      * @param list<string> $availablePeers
      * @return list<array<string, mixed>>
      */
-    public static function enqueue(StoryboardSpec $spec, JobManager $jobs, array $availablePeers = []): array
-    {
-        $schedule = self::buildSchedule($spec, $availablePeers);
+    public static function enqueue(
+        StoryboardSpec $spec,
+        JobManager $jobs,
+        array $availablePeers = [],
+        bool $balanceByDuration = true,
+    ): array {
+        $schedule = self::buildSchedule($spec, $availablePeers, $balanceByDuration);
         $submitted = [];
 
         foreach ($schedule['batches'] as $batch) {
