@@ -6,6 +6,8 @@ namespace Valgorithms\Rigmesh\Byond;
 
 use InvalidArgumentException;
 use RuntimeException;
+use Valgorithms\Rigmesh\Build\Key\BuildKey as SharedBuildKey;
+use Valgorithms\Rigmesh\Build\Process\ProcOpenBuildRunner;
 use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 
 /**
@@ -86,6 +88,9 @@ final class HermeticBuilder
             probeSha256: $probeSha,
             mapOverride: $mapReplaceTo,
         );
+        if (!SharedBuildKey::isValidKey($cacheKey)) {
+            throw new RuntimeException('Computed BYOND build cache key is not a valid SHA-256 hex digest.');
+        }
 
         $entryDir = rtrim($this->cacheDir, '\\/') . DIRECTORY_SEPARATOR . $cacheKey;
         $cachedDmb = $entryDir . DIRECTORY_SEPARATOR . 'probe.dmb';
@@ -211,39 +216,19 @@ final class HermeticBuilder
     private static function defaultRunner(): BuildProcessRunnerInterface
     {
         return new class () implements BuildProcessRunnerInterface {
+            private readonly ProcOpenBuildRunner $delegate;
+
+            public function __construct()
+            {
+                $this->delegate = new ProcOpenBuildRunner();
+            }
+
             public function run(array $argv, string $cwd): array
             {
-                $tmpDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-dm-' . bin2hex(random_bytes(5));
-                @mkdir($tmpDir, 0700, true);
-                $outFile = $tmpDir . DIRECTORY_SEPARATOR . 'dm.out';
-                $errFile = $tmpDir . DIRECTORY_SEPARATOR . 'dm.err';
-                try {
-                    $pipes = [];
-                    $proc = @proc_open(
-                        $argv,
-                        [0 => ['pipe', 'r'], 1 => ['file', $outFile, 'wb'], 2 => ['file', $errFile, 'wb']],
-                        $pipes,
-                        $cwd,
-                        null,
-                        ['bypass_shell' => true],
-                    );
-                    if (!is_resource($proc)) {
-                        return ['exit_code' => -1, 'output' => 'Failed to spawn DreamMaker process.'];
-                    }
-                    if (isset($pipes[0]) && is_resource($pipes[0])) {
-                        fclose($pipes[0]);
-                    }
-                    $code = proc_close($proc);
-                    $out = (is_file($outFile) ? (string) file_get_contents($outFile) : '')
-                        . "\n"
-                        . (is_file($errFile) ? (string) file_get_contents($errFile) : '');
+                $res = $this->delegate->run($argv, $cwd);
+                $output = trim($res['stdout'] . "\n" . $res['stderr']);
 
-                    return ['exit_code' => $code, 'output' => trim($out)];
-                } finally {
-                    @unlink($outFile);
-                    @unlink($errFile);
-                    @rmdir($tmpDir);
-                }
+                return ['exit_code' => $res['exit_code'], 'output' => $output];
             }
         };
     }
