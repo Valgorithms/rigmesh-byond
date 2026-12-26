@@ -27,12 +27,21 @@
         {
             "type": "vcs",
             "url": "https://github.com/Valgorithms/rigmesh-capture.git"
+        },
+        {
+            "type": "vcs",
+            "url": "https://github.com/Valgorithms/rigmesh-video.git"
+        },
+        {
+            "type": "vcs",
+            "url": "https://github.com/Valgorithms/rigmesh-build.git"
         }
     ],
     "require": {
         "php": "^8.6",
         "react/event-loop": "^1.5",
         "react/promise": "^3.2",
+        "valgorithms/rigmesh-build": "dev-master",
         "valgorithms/rigmesh-capture": "dev-master",
         "valgorithms/rigmesh-jobs": "dev-master",
         "valgorithms/rigmesh-protocol": "dev-master",
